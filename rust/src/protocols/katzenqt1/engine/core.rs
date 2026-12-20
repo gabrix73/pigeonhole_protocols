@@ -17,10 +17,6 @@ use crate::protocols::katzenqt1::engine::state::*;
 /// How many boxes of an upload are written at once.
 pub const WINDOW: usize = 8;
 
-/// How long, in milliseconds, what we have read waits for a message of ours to acknowledge it
-/// before a control message goes out to.
-pub const RECEIPT_DELAY: u64 = 30000;
-
 /// How long to wait, in milliseconds, before reading a box that was not there, after `n` misses
 /// before.
 pub fn backoff(n: usize) -> u64 {
@@ -81,18 +77,11 @@ struct Flight {
     /// The bytes of a file a download just brought, while the member reads the message without
     /// them.
     arriving: HashMap<(Key, Index), Vec<u8>>,
-    /// The content come in that no message of ours has acknowledged yet, numbered from
-    /// `receipts`, by chat; and the number each chat has a Tick out for.
-    unreceipted: HashMap<ChatId, usize>,
-    ticking: HashMap<ChatId, usize>,
-    receipts: usize,
 }
 
 impl Flight {
     fn forget(&mut self, chat: &str) {
         self.writing.remove(chat);
-        self.unreceipted.remove(chat);
-        self.ticking.remove(chat);
         self.reading.retain(|k| k.0 != chat);
         self.misses.retain(|k, _| k.0 != chat);
         self.fetched.retain(|k, _| k.0 != chat);
@@ -118,8 +107,6 @@ pub struct Engine {
     /// Pack a text message sent into the one before it, while that is not yet being written and
     /// both fit in a box.
     pub pack: bool,
-    /// [`RECEIPT_DELAY`], or 0 to acknowledge only in messages the user sends.
-    pub receipt_delay: u64,
     flight: Flight,
 }
 
@@ -132,7 +119,6 @@ struct Cx<'a> {
     me: &'a str,
     version: u64,
     pack: bool,
-    receipt_delay: u64,
 }
 
 /// The voucher payload's form a wire version mints: 1 the map form for version 3, else 2.
@@ -356,9 +342,9 @@ impl Cx<'_> {
         self.dirty(c);
     }
 
-    /// What the member sends now, `content` last; it acknowledges all we have read.
+    /// What the member sends now, `content` last; it acknowledges all we have read. Nothing else
+    /// acknowledges: acknowledgements ride only in messages the user sends.
     fn compose(&mut self, c: &mut Chat, content: Vec<u8>) -> Vec<Outgoing> {
-        self.flight.unreceipted.remove(&c.id);
         c.group.as_mut().unwrap().compose(Some(content))
     }
 
@@ -390,32 +376,8 @@ impl Cx<'_> {
         true
     }
 
-    /// Ask for a Tick when a receipt is due.
-    fn start_receipt(&mut self, c: &Chat) {
-        let Some(&n) = self.flight.unreceipted.get(&c.id) else {
-            return;
-        };
-        if self.receipt_delay == 0 || self.flight.ticking.get(&c.id) == Some(&n) {
-            return;
-        }
-        self.flight.ticking.insert(c.id.clone(), n);
-        self.emit(Action::Tick {
-            chat: c.id.clone(),
-            ms: self.receipt_delay,
-            n,
-        });
-    }
-
     /// A line for `content` from `sender`, and the file it carries kept.
     fn deliver(&mut self, c: &mut Chat, sender: Key, index: Index, content: &[u8]) {
-        if c.group.as_ref().is_some_and(|g| g.me() != sender)
-            && !self.flight.unreceipted.contains_key(&c.id)
-        {
-            self.flight.receipts += 1;
-            self.flight
-                .unreceipted
-                .insert(c.id.clone(), self.flight.receipts);
-        }
         let g = wire::Gcm::from_bytes(content);
         if g.as_ref().is_some_and(|g| g.msg_type == wire::MSG_PING) {
             let l = label(c, &sender);
@@ -1060,7 +1022,6 @@ fn chat_of(i: &Input) -> Option<&ChatId> {
         | Refused { chat, .. }
         | Read { chat, .. }
         | Wake { chat, .. }
-        | Tick { chat, .. }
         | ScanRead { chat, .. }
         | Walked { chat, .. }
         | Derived { chat, .. }
@@ -1087,7 +1048,6 @@ impl Engine {
             epoch: 0,
             wire_version: wire::CURRENT_VERSION,
             pack: true,
-            receipt_delay: RECEIPT_DELAY,
             flight: Flight::default(),
         }
     }
@@ -1101,7 +1061,6 @@ impl Engine {
             max: self.max_plaintext,
             version: self.wire_version,
             pack: self.pack,
-            receipt_delay: self.receipt_delay,
             me: &me,
         };
         for c in &mut self.state.chats {
@@ -1110,7 +1069,6 @@ impl Engine {
             cx.start_induction(c);
             cx.start_uploads(c);
             cx.start_downloads(c);
-            cx.start_receipt(c);
             cx.start_join(c);
         }
     }
@@ -1183,7 +1141,6 @@ impl Engine {
                     max: self.max_plaintext,
                     version: self.wire_version,
                     pack: self.pack,
-                    receipt_delay: self.receipt_delay,
                     me: &me,
                 };
                 if let Some(c) = self.state.chats.iter_mut().find(|c| &c.name == name) {
@@ -1245,7 +1202,6 @@ impl Engine {
                     max: self.max_plaintext,
                     version: self.wire_version,
                     pack: self.pack,
-                    receipt_delay: self.receipt_delay,
                     me: &me,
                 };
                 let Some(c) = self.state.chats.iter_mut().find(|c| &c.id == chat) else {
@@ -1272,7 +1228,6 @@ impl Engine {
                     max: self.max_plaintext,
                     version: self.wire_version,
                     pack: self.pack,
-                    receipt_delay: self.receipt_delay,
                     me: &me,
                 };
                 for c in &mut self.state.chats {
@@ -1316,7 +1271,6 @@ impl Engine {
             max: self.max_plaintext,
             version: self.wire_version,
             pack: self.pack,
-            receipt_delay: self.receipt_delay,
             me: &me,
         };
         let Some(c) = self.state.chats.iter_mut().find(|c| c.id == id) else {
@@ -1325,7 +1279,6 @@ impl Engine {
         let quiet = matches!(
             input,
             Input::Read { .. }
-                | Input::Tick { .. }
                 | Input::ReadChunk { .. }
                 | Input::ChunkIndexes { .. }
                 | Input::WroteChunk { .. }
@@ -1439,7 +1392,6 @@ impl Engine {
                 }
                 if let Some(g) = &mut c.group {
                     let out = g.begin_induction();
-                    cx.flight.unreceipted.remove(&id);
                     cx.enqueue(c, out, None, None, None);
                 }
                 c.inducting = Some(Inducting {
@@ -1647,15 +1599,6 @@ impl Engine {
             }
             // The chat's writes stop here: the job stays first, and nothing writes after it.
             Input::Refused { .. } => cx.notice(c, NoticeKind::Desync, &[]),
-            Input::Tick { n, .. } => {
-                if cx.flight.unreceipted.get(&id) != Some(&n) || c.group.is_none() {
-                    return;
-                }
-                cx.flight.unreceipted.remove(&id);
-                cx.flight.ticking.remove(&id);
-                let out = c.group.as_mut().unwrap().acknowledge();
-                cx.enqueue(c, out, None, None, None);
-            }
             Input::Read {
                 stream,
                 index,

@@ -50,6 +50,6 @@ hold alice
 repeat 60 send alice g a short message of about thirty
 jobs alice g
 ----
-message to box 6, 82 bytes
+message to box 6, 71 bytes
 message to next box, 1525 bytes
 message to next box, 501 bytes
