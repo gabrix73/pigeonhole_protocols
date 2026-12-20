@@ -80,8 +80,8 @@ pub struct World {
     /// Members who reply to a voucher as katzenqt does for a conversation that keeps no rosters:
     /// with the members' read caps alone.
     pub rosterless: HashSet<usize>,
-    /// Plain clients neither pack messages nor send receipts, as group_chat_client's, whose
-    /// scenarios testdata/katzenqt1/client_scenarios are.
+    /// Plain clients do not pack messages, as group_chat_client's, whose scenarios
+    /// testdata/katzenqt1/client_scenarios are.
     pub plain: bool,
 }
 
@@ -145,7 +145,6 @@ impl World {
         let mut e = Engine::new(state, 1530);
         if self.plain {
             e.pack = false;
-            e.receipt_delay = 0;
         }
         e
     }

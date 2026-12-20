@@ -15,8 +15,8 @@ in the group, out of band: in person, or over another messenger. That member **i
 code; the joiner then learns the group's streams and the group learns theirs, and everyone starts
 reading the newcomer.
 
-Members **acknowledge** what they have read in the next message they send, so a message shows as
-read only once a reader has said something since.
+Members **acknowledge** what they have read in the next message they send, and never on their
+own, so a message shows as read only once a reader has said something since.
 
 The client keeps everything in its **state directory**: groups, messages, files received, and the
 network work still under way. Every change is saved there before any of the work it leads to goes

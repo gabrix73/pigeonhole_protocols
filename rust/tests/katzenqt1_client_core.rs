@@ -94,6 +94,40 @@ fn two_members() {
     assert!(w.chat(0, "g").unwrap().names.values().any(|n| n == "bob"));
 }
 
+/// What Bob reads is acknowledged only in a message he sends. Left alone, however long, nothing is
+/// written, so Alice cannot learn from his boxes whether he is online.
+#[test]
+fn no_receipt_on_its_own() {
+    let mut w = world(&["alice", "bob"]);
+    found_and_join(&mut w);
+    send(&mut w, 0, "are you there");
+    assert!(
+        w.run_until(|w| w.says(1, "g", "are you there"), LIMIT),
+        "bob does not read alice"
+    );
+    let acked = |w: &World| {
+        let c = w.chat(0, "g").unwrap();
+        c.log
+            .iter()
+            .any(|l| l.text == "are you there" && c.acknowledged(l))
+    };
+    let boxes = w.sim.plaintexts().len();
+    for _ in 0..10 {
+        w.run_to(w.clock + LIMIT);
+    }
+    let n = w.sim.plaintexts().len();
+    assert!(
+        n == boxes && !acked(&w),
+        "left alone, {} boxes were written",
+        n - boxes
+    );
+    send(&mut w, 1, "yes");
+    assert!(
+        w.run_until(acked, LIMIT),
+        "bob's message does not acknowledge alice's"
+    );
+}
+
 /// katzenqt replies to a voucher with the members' read caps alone when its conversation keeps no
 /// rosters, as one does that had members before rosters or joined through such a reply. The
 /// newcomer joins anyway, as katzenqt's own joiner does, and reads and is read by every member.

@@ -91,8 +91,8 @@ type scWorld struct {
 	// rosterless are the members who reply to a voucher as katzenqt does for a conversation
 	// that keeps no rosters: with the members' read caps alone.
 	rosterless map[int]bool
-	// plain clients neither pack messages nor send receipts, as group_chat_client's, whose
-	// scenarios testdata/katzenqt1/client_scenarios are.
+	// plain clients do not pack messages, as group_chat_client's, whose scenarios
+	// testdata/katzenqt1/client_scenarios are.
 	plain bool
 }
 
@@ -114,7 +114,7 @@ func (w *scWorld) who(name string) int {
 func (w *scWorld) engine(s *engine.State) *engine.Engine {
 	e := engine.New(s, 1530)
 	if w.plain {
-		e.Pack, e.ReceiptDelay = false, 0
+		e.Pack = false
 	}
 	return e
 }

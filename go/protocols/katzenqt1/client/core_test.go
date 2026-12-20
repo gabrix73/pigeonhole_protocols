@@ -133,6 +133,32 @@ func TestTwoMembers(t *testing.T) {
 	}
 }
 
+// TestNoReceiptOnItsOwn: what Bob reads is acknowledged only in a message he sends. Left alone,
+// however long, nothing is written, so Alice cannot learn from his boxes whether he is online.
+func TestNoReceiptOnItsOwn(t *testing.T) {
+	w := newWorld("alice", "bob")
+	foundAndJoin(t, w)
+	send(w, 0, "g", "are you there")
+	if !w.runUntil(func() bool { return w.says(1, "g", "are you there") }, limit) {
+		t.Fatal("bob does not read alice")
+	}
+	acked := func() bool {
+		c := w.chatOf(0, "g")
+		return slices.ContainsFunc(c.Log, func(l *engine.Line) bool { return l.Text == "are you there" && c.Acknowledged(l) })
+	}
+	boxes := len(w.sim.Plaintexts())
+	for range 10 {
+		w.runTo(w.clock + limit)
+	}
+	if n := len(w.sim.Plaintexts()); n != boxes || acked() {
+		t.Fatalf("left alone, %d boxes were written", n-boxes)
+	}
+	send(w, 1, "g", "yes")
+	if !w.runUntil(acked, limit) {
+		t.Fatal("bob's message does not acknowledge alice's")
+	}
+}
+
 // TestJoinsThroughAReplyWithoutRosters: katzenqt replies to a voucher with the members' read caps
 // alone when its conversation keeps no rosters, as one does that had members before rosters or
 // joined through such a reply. The newcomer joins anyway, as katzenqt's own joiner does, and
