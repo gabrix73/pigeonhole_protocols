@@ -86,6 +86,26 @@ def test_join_and_chat(world):
     bob.close()
 
 
+def test_no_receipt_on_its_own(world):
+    """What bob reads is acknowledged only in a message he sends. Left alone, however long,
+    nothing is written, so alice cannot learn from his boxes whether he is online."""
+    sim, clock, make = world
+    alice, bob = join(make, sim)
+    alice.feed(eng.Send("g", "are you there"))
+    settle([alice, bob], 30_000)
+    assert texts(bob, "g") == ["alice: are you there"]
+    line = [l for l in alice.lines("g") if l.notice is None][0]
+    boxes = len(sim.boxes)
+    settle([alice, bob], 6_000_000, step=10_000)
+    assert len(sim.boxes) == boxes, "left alone, %d boxes were written" % (len(sim.boxes) - boxes)
+    assert not alice.state.chat("g").acknowledged(line)
+    bob.feed(eng.Send("g", "yes"))
+    settle([alice, bob], 30_000)
+    assert alice.state.chat("g").acknowledged(line)
+    alice.close()
+    bob.close()
+
+
 def test_restart_keeps_state_and_reads_on(world):
     sim, clock, make = world
     alice, bob = join(make, sim)

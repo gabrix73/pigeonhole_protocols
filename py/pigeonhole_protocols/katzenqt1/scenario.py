@@ -75,13 +75,13 @@ class World:
         self.opened: Dict[Tuple[int, str], eng.OpenedIn] = {}
         self.rosterless: Set[int] = set()
         self.unsaved: List[str] = []
-        # Plain clients neither pack messages nor send receipts, as group_chat_client's, whose
-        # scenarios testdata/katzenqt1/client_scenarios are.
+        # Plain clients do not pack messages, as group_chat_client's, whose scenarios
+        # testdata/katzenqt1/client_scenarios are.
         self.plain = plain
 
     def engine(self, state) -> eng.Engine:
         if self.plain:
-            return eng.Engine(state, MAX_PLAINTEXT, pack=False, receipt_delay=0)
+            return eng.Engine(state, MAX_PLAINTEXT, pack=False)
         return eng.Engine(state, MAX_PLAINTEXT)
 
     # ---- members ----

@@ -22,10 +22,16 @@ holds the vectors.
 
 ## Receipts
 
-What a member has read is acknowledged in its next message. When it has sent nothing 30 seconds
-after reading something (`ReceiptDelay`), a control message carries the acknowledgements alone.
-Boxes that carry no content, such as these, are not acknowledged on their own, so receipts do not
-answer receipts.
+What a member has read is acknowledged in the next message its user sends, packed or not, and in
+nothing else. The engine never writes a box only to acknowledge, however long the user stays
+quiet. A receipt sent on its own would be a forced interaction: a writer could post to the group
+and watch for it to learn whether a reader is online, and on a mesh, where boxes cross bridges in
+the open, so could anyone watching the link. Echomix rules this out: acknowledgements are never
+sent automatically, so a malicious writer cannot probe whether a reader of their channel is
+online. A message therefore shows as read only once a reader has said something since.
 
-`Pack` and `ReceiptDelay` on the engine turn either off (`pack`, `receipt_delay` in Rust and
-Python); a client writing wire version 3 or 4 never packs.
+Earlier versions wrote a control message carrying the acknowledgements alone 30 seconds after
+reading (`ReceiptDelay`, with the `Tick` input and `DoTick` action); all of it is gone.
+
+`Pack` on the engine turns packing off (`pack` in Rust and Python); a client writing wire version
+3 or 4 never packs.
