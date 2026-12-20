@@ -1,6 +1,7 @@
 # Messages sent while one of ours is being written wait packed in one box, as many as fit. What a
-# member has read is acknowledged by its next message, or 30 seconds after it read something, when
-# it has sent nothing since, by a control message of its own.
+# member has read is acknowledged only by the next message its user sends: however long it waits,
+# nothing goes out on its own, since a receipt sent unbidden would tell the writer, and anyone
+# watching the link, that the reader is online.
 
 create alice g
 join bob g
@@ -38,27 +39,28 @@ alice ✓: three
 
 pending bob
 ----
-Tick Wake
+Wake
 
+run
 run
 show alice g
 ----
 — a new group: adding a member's voucher code adds them
 — reading the voucher
 — added ~bob: they now read everything said in this group
-alice ✓✓: one
-alice ✓✓: two
-alice ✓✓: three
+alice ✓: one
+alice ✓: two
+alice ✓: three
 
 acked alice g
 ----
-bob:2
+none
 
 hold alice
 repeat 30 send alice g thirty messages of about fifty bytes each, in a row
 jobs alice g
 ----
-message to box 3, 102 bytes
+message to box 3, 91 bytes
 message to next box, 1524 bytes
 message to next box, 91 bytes
 
@@ -107,13 +109,21 @@ send alice g five
 run 20
 pending bob
 ----
-Tick Wake
+Wake
+
+acked alice g
+----
+none
 
 send bob g got it
 run
 pending bob
 ----
 Wake
+
+acked alice g
+----
+bob:6
 
 show alice g
 ----
