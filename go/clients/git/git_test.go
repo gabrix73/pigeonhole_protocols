@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -90,44 +89,31 @@ func TestClientEndToEnd(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// 1. Test GetInfoRefs
 	srvConn, clientConn := newMockPair()
-	var wg sync.WaitGroup
-	wg.Add(1)
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		if err := server.Handle(ctx, srvConn); err != nil {
-			t.Errorf("server.Handle failed: %v", err)
-		}
+		_ = server.Handle(ctx, srvConn)
+		close(done)
 	}()
+	client := NewClient(nil)
 
-	refsData, err := GetInfoRefs(ctx, clientConn, "myrepo.git", "git-upload-pack")
+	refsData, err := client.InfoRefs(ctx, clientConn, "myrepo.git", "git-upload-pack")
 	if err != nil {
-		t.Fatalf("GetInfoRefs failed: %v", err)
+		cancel()
+		t.Fatalf("InfoRefs failed: %v", err)
 	}
 	if !bytes.Contains(refsData, []byte("refs/heads/")) {
 		t.Errorf("expected refs advertisement, got:\n%s", string(refsData))
 	}
-	wg.Wait()
 
-	// 2. Test GetBundle
-	srvConn2, clientConn2 := newMockPair()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := server.Handle(ctx, srvConn2); err != nil {
-			t.Errorf("server.Handle failed: %v", err)
-		}
-	}()
-
-	bundleBytes, err := GetBundle(ctx, clientConn2, "myrepo.git", "")
+	bundleBytes, err := client.Bundle(ctx, clientConn, "myrepo.git", "")
 	if err != nil {
-		t.Fatalf("GetBundle failed: %v", err)
+		cancel()
+		t.Fatalf("Bundle failed: %v", err)
 	}
 	if !bytes.HasPrefix(bundleBytes, []byte("# v2 git bundle")) && !bytes.HasPrefix(bundleBytes, []byte("# v3 git bundle")) {
 		t.Errorf("expected git bundle header, got %q", string(bundleBytes[:20]))
 	}
-	wg.Wait()
+	cancel()
+	<-done
 }

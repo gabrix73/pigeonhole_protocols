@@ -3,14 +3,16 @@ package git
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/katzenpost/hpqc/sign/schemes"
 	"github.com/katzenpost/katzenpost/pigeonservice/common"
 )
 
@@ -47,7 +49,6 @@ func (m *mockConn) Send(ctx context.Context, msg []byte) error {
 	}
 }
 
-// initTestRepo creates a valid temporary Git repository with an initial commit.
 func initTestRepo(t *testing.T, dir, name string) string {
 	t.Helper()
 	repoPath := filepath.Join(dir, name)
@@ -83,25 +84,76 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	return out.String()
 }
 
+type testSession struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	cli    *mockConn
+	done   chan error
+}
+
+func startSession(t *testing.T, server *Server) *testSession {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	srvConn, cliConn := newMockPair()
+	done := make(chan error, 1)
+	go func() { done <- server.Handle(ctx, srvConn) }()
+	return &testSession{ctx: ctx, cancel: cancel, cli: cliConn, done: done}
+}
+
+func (s *testSession) close() {
+	s.cancel()
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (s *testSession) request(t *testing.T, req *Request) Response {
+	t.Helper()
+	raw, err := common.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if err := s.cli.Send(s.ctx, raw); err != nil {
+		t.Fatalf("send failed: %v", err)
+	}
+	rawResp, err := s.cli.Recv(s.ctx)
+	if err != nil {
+		t.Fatalf("recv failed: %v", err)
+	}
+	var resp Response
+	if err := common.Unmarshal(rawResp, &resp); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	return resp
+}
+
 func TestServerPathSecurity(t *testing.T) {
 	tmpDir := t.TempDir()
 	initTestRepo(t, tmpDir, "valid-repo")
+	initTestRepo(t, tmpDir, "repo..name")
 
 	server, err := NewServer(tmpDir)
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
 
-	// Valid access
-	path, err := server.ResolveRepo("valid-repo")
-	if err != nil {
+	if _, err := server.ResolveRepo("valid-repo"); err != nil {
 		t.Errorf("expected valid-repo to resolve, got: %v", err)
 	}
-	if !strings.HasPrefix(path, tmpDir) {
-		t.Errorf("path %s escaped tmpDir %s", path, tmpDir)
+	if _, err := server.ResolveRepo("repo..name"); err != nil {
+		t.Errorf("expected repo..name to resolve, got: %v", err)
+	}
+	if _, err := server.ResolveRepo("valid-repo/hello.txt/.."); err == nil {
+		t.Errorf("expected dot-dot path element to be rejected")
 	}
 
-	// Path traversal attempts
+	outside := t.TempDir()
+	initTestRepo(t, outside, "outside-repo")
+	if err := os.Symlink(filepath.Join(outside, "outside-repo"), filepath.Join(tmpDir, "escape")); err != nil {
+		t.Fatal(err)
+	}
+
 	traversalCases := []string{
 		"../etc/passwd",
 		"../../secret",
@@ -109,63 +161,27 @@ func TestServerPathSecurity(t *testing.T) {
 		"valid-repo/../../etc",
 		"",
 		".",
+		"escape",
 		"non-existent",
 	}
-
 	for _, tc := range traversalCases {
-		_, err := server.ResolveRepo(tc)
-		if err == nil {
+		if _, err := server.ResolveRepo(tc); err == nil {
 			t.Errorf("expected error for %q, got nil", tc)
 		}
 	}
 }
 
-func TestInfoRefsAndBundle(t *testing.T) {
+func TestInfoRefsAndBundleOnOneSession(t *testing.T) {
 	tmpDir := t.TempDir()
 	initTestRepo(t, tmpDir, "demo.git")
-
 	server, err := NewServer(tmpDir)
 	if err != nil {
 		t.Fatalf("NewServer failed: %v", err)
 	}
+	sess := startSession(t, server)
+	defer sess.close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	// 1. Test InfoRefs
-	srvConn, clientConn := newMockPair()
-	reqBytes, err := common.Marshal(&Request{
-		Action:  ActionInfoRefs,
-		Repo:    "demo.git",
-		Service: "git-upload-pack",
-	})
-	if err != nil {
-		t.Fatalf("marshal failed: %v", err)
-	}
-
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := server.Handle(ctx, srvConn); err != nil {
-			t.Errorf("Handle failed: %v", err)
-		}
-	}()
-
-	if err := clientConn.Send(ctx, reqBytes); err != nil {
-		t.Fatalf("Send failed: %v", err)
-	}
-
-	rawResp, err := clientConn.Recv(ctx)
-	if err != nil {
-		t.Fatalf("Recv failed: %v", err)
-	}
-
-	var resp Response
-	if err := common.Unmarshal(rawResp, &resp); err != nil {
-		t.Fatalf("Unmarshal failed: %v", err)
-	}
-
+	resp := sess.request(t, &Request{Action: ActionInfoRefs, Repo: "demo.git", Service: "git-upload-pack"})
 	if resp.Error != "" {
 		t.Fatalf("unexpected error response: %s", resp.Error)
 	}
@@ -175,36 +191,159 @@ func TestInfoRefsAndBundle(t *testing.T) {
 	if !bytes.Contains(resp.Payload, []byte("refs/heads/")) {
 		t.Errorf("expected refs advertisement, got:\n%s", string(resp.Payload))
 	}
-	wg.Wait()
 
-	// 2. Test Bundle creation
-	srvConn2, clientConn2 := newMockPair()
-	bundleReqBytes, _ := common.Marshal(&Request{
-		Action: ActionBundle,
-		Repo:   "demo.git",
-	})
+	resp = sess.request(t, &Request{Action: ActionBundle, Repo: "demo.git"})
+	if resp.Error != "" {
+		t.Fatalf("bundle error: %s", resp.Error)
+	}
+	if !bytes.HasPrefix(resp.Payload, []byte("# v2 git bundle")) && !bytes.HasPrefix(resp.Payload, []byte("# v3 git bundle")) {
+		t.Errorf("expected git bundle magic header, got: %q", string(resp.Payload[:20]))
+	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if err := server.Handle(ctx, srvConn2); err != nil {
-			t.Errorf("Handle failed: %v", err)
-		}
-	}()
+	sha := strings.TrimSpace(runGit(t, filepath.Join(tmpDir, "demo.git"), "rev-parse", "HEAD"))
+	want := fmt.Sprintf("want %s ofs-delta\n", sha)
+	done := "done\n"
+	uploadPayload := []byte(fmt.Sprintf("%04x%s0000%04x%s", len(want)+4, want, len(done)+4, done))
+	resp = sess.request(t, &Request{Action: ActionUploadPack, Repo: "demo.git", Payload: uploadPayload})
+	if resp.Error != "" {
+		t.Fatalf("upload-pack error: %s", resp.Error)
+	}
+	if !bytes.Contains(resp.Payload, []byte("NAK")) || !bytes.Contains(resp.Payload, []byte("PACK")) {
+		t.Errorf("expected NAK and PACK in upload-pack response, got %q", string(resp.Payload))
+	}
+}
 
-	_ = clientConn2.Send(ctx, bundleReqBytes)
-	rawBundleResp, err := clientConn2.Recv(ctx)
+func TestBundleRefValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	initTestRepo(t, tmpDir, "demo.git")
+	server, err := NewServer(tmpDir)
 	if err != nil {
-		t.Fatalf("Recv failed: %v", err)
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	sess := startSession(t, server)
+	defer sess.close()
+
+	for _, ref := range []string{"--all", "HEAD", "refs/heads/a b", "../refs/heads/main", "refs/remotes/origin/main"} {
+		resp := sess.request(t, &Request{Action: ActionBundle, Repo: "demo.git", Ref: ref})
+		if resp.Error != "git: invalid ref" {
+			t.Errorf("ref %q: expected invalid ref error, got %q", ref, resp.Error)
+		}
 	}
 
-	var bundleResp Response
-	_ = common.Unmarshal(rawBundleResp, &bundleResp)
-	if bundleResp.Error != "" {
-		t.Fatalf("bundle error: %s", bundleResp.Error)
+	branch := strings.TrimSpace(runGit(t, filepath.Join(tmpDir, "demo.git"), "symbolic-ref", "--short", "HEAD"))
+	resp := sess.request(t, &Request{Action: ActionBundle, Repo: "demo.git", Ref: "refs/heads/" + branch})
+	if resp.Error != "" {
+		t.Fatalf("valid ref bundle failed: %s", resp.Error)
 	}
-	if !bytes.HasPrefix(bundleResp.Payload, []byte("# v2 git bundle")) && !bytes.HasPrefix(bundleResp.Payload, []byte("# v3 git bundle")) {
-		t.Errorf("expected git bundle magic header, got: %q", string(bundleResp.Payload[:20]))
+}
+
+func TestReadOnlyAndErrors(t *testing.T) {
+	tmpDir := t.TempDir()
+	initTestRepo(t, tmpDir, "demo.git")
+	server, err := NewServer(tmpDir)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
 	}
-	wg.Wait()
+	sess := startSession(t, server)
+	defer sess.close()
+
+	resp := sess.request(t, &Request{Action: ActionReceivePack, Repo: "demo.git"})
+	if resp.Error != "git: service is read-only" {
+		t.Errorf("expected read-only error, got %q", resp.Error)
+	}
+	resp = sess.request(t, &Request{Action: ActionInfoRefs, Repo: "demo.git", Service: "git-receive-pack"})
+	if resp.Error != "git: service is read-only" {
+		t.Errorf("expected read-only info-refs error, got %q", resp.Error)
+	}
+	resp = sess.request(t, &Request{Action: ActionInfoRefs, Repo: "../outside", Service: "git-upload-pack"})
+	if resp.Error != "git: invalid repository" || strings.Contains(resp.Error, tmpDir) {
+		t.Errorf("expected sanitized invalid repository error, got %q", resp.Error)
+	}
+	resp = sess.request(t, &Request{Action: ActionInfoRefs, Repo: "missing.git", Service: "git-upload-pack"})
+	if resp.Error != "git: repository not found" || strings.Contains(resp.Error, tmpDir) {
+		t.Errorf("expected sanitized repo not found error, got %q", resp.Error)
+	}
+	resp = sess.request(t, &Request{Action: ActionInfoRefs, Repo: "demo.git", Service: "bogus"})
+	if resp.Error != "git: unsupported service" {
+		t.Errorf("expected unsupported service error, got %q", resp.Error)
+	}
+}
+
+func TestPushAuthorization(t *testing.T) {
+	tmpDir := t.TempDir()
+	initTestRepo(t, tmpDir, "demo.git")
+	sch := schemes.ByName("Ed25519")
+	pub, priv, err := sch.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubBytes, err := pub.MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServerWithConfig(Config{
+		ReposDir:  tmpDir,
+		AllowPush: true,
+		PushKeys:  []PushKey{{Scheme: sch.Name(), PublicKey: pubBytes}},
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithConfig failed: %v", err)
+	}
+	sess := startSession(t, server)
+	defer sess.close()
+
+	req := &Request{Action: ActionInfoRefs, Repo: "demo.git", Service: "git-receive-pack"}
+	resp := sess.request(t, req)
+	if resp.Error != "git: push not authorized" {
+		t.Errorf("expected unauthorized, got %q", resp.Error)
+	}
+
+	empty := sha256.Sum256(nil)
+	req.PushKeyScheme = sch.Name()
+	req.PushSignature = sch.Sign(priv, PushAuthMessage(req.Action, req.Service, req.Repo, empty), nil)
+	resp = sess.request(t, req)
+	if resp.Error != "" {
+		t.Errorf("expected authorized info-refs, got %q", resp.Error)
+	}
+	if !bytes.Contains(resp.Payload, []byte("refs/heads/")) {
+		t.Errorf("expected refs advertisement")
+	}
+
+	// Wrong signature length/content is rejected.
+	req.PushSignature = []byte("bad")
+	resp = sess.request(t, req)
+	if resp.Error != "git: push not authorized" {
+		t.Errorf("expected unauthorized for bad signature, got %q", resp.Error)
+	}
+
+	// AllowPush requires an allowlist.
+	if _, err := NewServerWithConfig(Config{ReposDir: tmpDir, AllowPush: true}); err == nil {
+		t.Errorf("expected config error without push keys")
+	}
+}
+
+func TestSizeLimits(t *testing.T) {
+	tmpDir := t.TempDir()
+	initTestRepo(t, tmpDir, "demo.git")
+	server, err := NewServerWithConfig(Config{ReposDir: tmpDir, MaxResponseBytes: 16})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := startSession(t, server)
+	defer sess.close()
+	resp := sess.request(t, &Request{Action: ActionInfoRefs, Repo: "demo.git", Service: "git-upload-pack"})
+	if resp.Error != "git: response too large" {
+		t.Errorf("expected response too large, got %q", resp.Error)
+	}
+
+	server2, err := NewServerWithConfig(Config{ReposDir: tmpDir, MaxRequestBytes: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess2 := startSession(t, server2)
+	defer sess2.close()
+	resp = sess2.request(t, &Request{Action: ActionUploadPack, Repo: "demo.git", Payload: []byte("1234567890")})
+	if resp.Error != "git: request too large" {
+		t.Errorf("expected request too large, got %q", resp.Error)
+	}
 }

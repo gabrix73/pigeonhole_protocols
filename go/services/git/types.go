@@ -10,19 +10,23 @@ import (
 
 // Common error definitions.
 var (
-	ErrInvalidRepoName = errors.New("git: invalid or unsafe repository name")
-	ErrRepoNotFound    = errors.New("git: repository not found")
-	ErrUnsupportedCmd  = errors.New("git: unsupported command or action")
-	ErrServiceFailed   = errors.New("git: git subprocess execution failed")
+	ErrInvalidRepoName  = errors.New("git: invalid or unsafe repository name")
+	ErrRepoNotFound     = errors.New("git: repository not found")
+	ErrUnsupportedCmd   = errors.New("git: unsupported command or action")
+	ErrUnsupportedSvc   = errors.New("git: unsupported service")
+	ErrMalformedRequest = errors.New("git: malformed request")
+	ErrInvalidRef       = errors.New("git: invalid ref")
+	ErrReadOnly         = errors.New("git: service is read-only")
+	ErrUnauthorized     = errors.New("git: push not authorized")
+	ErrRequestTooLarge  = errors.New("git: request exceeds size limit")
+	ErrResponseTooLarge = errors.New("git: response exceeds size limit")
+	ErrOperationFailed  = errors.New("git: repository operation failed")
 )
 
 // Action identifies the requested Git operation.
 type Action string
 
 const (
-	// ActionConnect initiates a bidirectional streaming session to git-upload-pack or git-receive-pack.
-	ActionConnect Action = "connect"
-
 	// ActionInfoRefs requests ref advertisement (stateless RPC).
 	ActionInfoRefs Action = "info-refs"
 
@@ -37,25 +41,28 @@ const (
 )
 
 // Request defines a Git operation request sent over Pigeonhole.
+// Payloads larger than one Pigeonhole box are published to a separate stream
+// and referenced by PayloadStream, the serialized bacap.ReadCap. PayloadDigest
+// is the SHA-256 of the payload and must accompany a streamed payload.
 type Request struct {
-	Action  Action `cbor:"action"`
-	Repo    string `cbor:"repo"`
-	Service string `cbor:"service,omitempty"` // "git-upload-pack" or "git-receive-pack"
-	Payload []byte `cbor:"payload,omitempty"` // Stdin / negotiation data
-	Ref     string `cbor:"ref,omitempty"`     // Specific ref or empty for --all
+	Action        Action `cbor:"action"`
+	Repo          string `cbor:"repo"`
+	Service       string `cbor:"service,omitempty"` // "git-upload-pack" or "git-receive-pack"
+	Payload       []byte `cbor:"payload,omitempty"` // Stdin / negotiation data
+	PayloadStream []byte `cbor:"payload_stream,omitempty"`
+	PayloadDigest []byte `cbor:"payload_digest,omitempty"`
+	Ref           string `cbor:"ref,omitempty"` // Specific ref or empty for --all
+	PushKeyScheme string `cbor:"push_key_scheme,omitempty"`
+	PushSignature []byte `cbor:"push_signature,omitempty"`
 }
 
-// Response defines the server's reply to a Git request.
+// Response defines the server's reply to a Git request. Payloads larger than
+// one Pigeonhole box are published to a separate stream and referenced by
+// PayloadStream, the serialized bacap.ReadCap.
 type Response struct {
-	Payload []byte `cbor:"payload,omitempty"`
-	Error   string `cbor:"error,omitempty"`
-}
-
-// StreamChunk carries stream data for bidirectional session streaming.
-type StreamChunk struct {
-	Data []byte `cbor:"data,omitempty"`
-	EOF  bool   `cbor:"eof,omitempty"`
-	Err  string `cbor:"err,omitempty"`
+	Payload       []byte `cbor:"payload,omitempty"`
+	PayloadStream []byte `cbor:"payload_stream,omitempty"`
+	Error         string `cbor:"error,omitempty"`
 }
 
 // Conn represents one end of a Pigeonhole connection or session.
