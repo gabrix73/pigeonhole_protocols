@@ -4,12 +4,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/katzenpost/hpqc/sign/schemes"
 
 	client "github.com/katzenpost/pigeonhole_protocols/go/clients/git"
 	services "github.com/katzenpost/pigeonhole_protocols/go/services/git"
@@ -61,6 +65,35 @@ func runCmd(dir string, env []string, name string, args ...string) (string, erro
 		return stdout.String(), fmt.Errorf("%v failed: %w (stderr: %s)", args, err, stderr.String())
 	}
 	return stdout.String(), nil
+}
+
+func writePushKeyFile(path string) error {
+	sch := schemes.ByName("Ed25519")
+	if sch == nil {
+		return fmt.Errorf("Ed25519 sign scheme not found")
+	}
+	pub, priv, err := sch.GenerateKey()
+	if err != nil {
+		return err
+	}
+	pubBytes, err := pub.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	privBytes, err := priv.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	kf := client.PushKeyFile{
+		Scheme:     sch.Name(),
+		PublicKey:  base64.StdEncoding.EncodeToString(pubBytes),
+		PrivateKey: base64.StdEncoding.EncodeToString(privBytes),
+	}
+	raw, err := json.Marshal(kf)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, raw, 0o600)
 }
 
 func main() {
@@ -119,37 +152,49 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
 	// Step 3: Test client Go API: InfoRefs & Bundle
 	fmt.Printf("[3/5] Testing Client API (InfoRefs advertisement and Git Bundle creation)...\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	srvConn, cliConn := newPipePair()
+	done := make(chan struct{})
 	go func() {
 		_ = server.Handle(ctx, srvConn)
+		close(done)
 	}()
-
-	refs, err := client.GetInfoRefs(ctx, cliConn, "project.git", "git-upload-pack")
+	refs, err := client.NewClient(nil).InfoRefs(ctx, cliConn, "project.git", "git-upload-pack")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "GetInfoRefs failed: %v\n", err)
+		cancel()
+		fmt.Fprintf(os.Stderr, "InfoRefs failed: %v\n", err)
 		os.Exit(1)
 	}
 	fmt.Printf("      Ref Advertisement received: %d bytes\n", len(refs))
+	cancel()
+	<-done
 
+	ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
 	srvConn2, cliConn2 := newPipePair()
+	done2 := make(chan struct{})
 	go func() {
 		_ = server.Handle(ctx, srvConn2)
+		close(done2)
 	}()
-
-	bundleData, err := client.GetBundle(ctx, cliConn2, "project.git", "")
+	bundleData, err := client.NewClient(nil).Bundle(ctx, cliConn2, "project.git", "")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "GetBundle failed: %v\n", err)
+		cancel()
+		fmt.Fprintf(os.Stderr, "Bundle failed: %v\n", err)
 		os.Exit(1)
 	}
 	fmt.Printf("      Git Bundle received: %d bytes (magic header verified)\n", len(bundleData))
+	cancel()
+	<-done2
 
-	// Step 4: Test Native Git clone over pigeonhole://
-	fmt.Printf("[4/5] Executing native 'git clone pigeonhole://localhost/project.git'...\n")
+	// Step 4: Test Native Git clone over pigeonhole://local/
+	keyPath := filepath.Join(tmpDir, "push-key.json")
+	if err := writePushKeyFile(keyPath); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write push key: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("[4/5] Executing native 'git clone pigeonhole://local/project.git'...\n")
 	binDir, err := filepath.Abs("bin")
 	if err != nil {
 		binDir = "."
@@ -159,9 +204,10 @@ func main() {
 	gitEnv := append(os.Environ(),
 		fmt.Sprintf("PATH=%s:%s", binDir, os.Getenv("PATH")),
 		fmt.Sprintf("PIGEONHOLE_GIT_DIR=%s", reposDir),
+		fmt.Sprintf("PIGEONHOLE_GIT_PUSH_KEY=%s", keyPath),
 	)
 
-	cloneOut, err := runCmd("", gitEnv, "git", "clone", "pigeonhole://localhost/project.git", cloneDest)
+	cloneOut, err := runCmd("", gitEnv, "git", "clone", "pigeonhole://local/project.git", cloneDest)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "native git clone failed: %v\nOutput: %s\n", err, cloneOut)
 		os.Exit(1)
@@ -175,8 +221,8 @@ func main() {
 	}
 	fmt.Printf("      Clone succeeded! README verified (%d bytes)\n", len(content))
 
-	// Step 5: Test Native Git push over pigeonhole://
-	fmt.Printf("[5/5] Creating new commit in cloned repo and executing native 'git push origin main'...\n")
+	// Step 5: Test Native Git push over pigeonhole:// with signed authorization
+	fmt.Printf("[5/5] Creating new commit and pushing with a signed hpqc authorization...\n")
 	_, _ = runCmd(cloneDest, nil, "git", "config", "user.name", "Pigeonhole Committer")
 	_, _ = runCmd(cloneDest, nil, "git", "config", "user.email", "committer@katzenpost.network")
 	_, _ = runCmd(cloneDest, nil, "git", "config", "commit.gpgsign", "false")
